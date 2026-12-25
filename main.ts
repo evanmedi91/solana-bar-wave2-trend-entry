@@ -1,306 +1,103 @@
-// Wave Two Trend Rider — Solana 1h paper-trading bot (plain JS, no deps).
-// Reads one JSON object from stdin, writes {"orders":[...]} to stdout.
-// Tolerant input: candles | bars | prices (objects, arrays, or numbers),
-// position (number, object, or array), cash (number or nested fields),
-// plus optional cooldown state (see inCooldown below).
-// Strategy ("wave"): ride the second wave of a trend — enter only on a
-// Donchian-20 breakout confirmed by an EMA uptrend and rising volume,
-// size at 15% of cash, then exit on EMA cross-down, -5% stop, +12% take
-// profit, or a 6% trailing stop from the peak. After an exit, a 3-bar
-// cooldown blocks re-entry so the bot does not chase its own tail in chop.
-// Empty orders when the data is insufficient or no setup is present.
-// Paper trading only.
-"use strict";
+// Wave Two Trend Rider — hourly bars paper bot, agent-fun/bars-replay/v1.
+// Self-contained: node:readline only, deterministic, bounded work per bar
+// (a fixed 16-slot ring of highs, so O(1)). Entry: close breaks the prior
+// 16-bar Donchian high while EMA(8) > EMA(20) and close > EMA(20).
+// Exit: EMA cross down, -5% stop, +12% take-profit, or 6% trailing stop
+// from the peak close since entry; then a 3-bar cooldown before re-entry.
+// At most 3 positions, 4 orders per bar, buys at most 15% of equity and
+// 2% of the shallowest pool depth, slippage capped at 100 bps.
+import { createInterface } from 'node:readline';
 
-const SYMBOL = "SOL/USDC";
-const DONCHIAN = 20;        // breakout lookback (1h bars)
-const EMA_FAST = 9;
-const EMA_SLOW = 21;
-const RISK_FRACTION = 0.15; // risk 15% of cash per entry
-const STOP_LOSS = -0.05;    // exit at -5% from entry
-const TAKE_PROFIT = 0.12;   // exit at +12% from entry
-const TRAILING_STOP = 0.06; // exit 6% below the peak once in profit
-const COOLDOWN_BARS = 3;    // no re-entry for 3 bars (3h) after an exit
-const MIN_BARS = DONCHIAN + 1;
+const FAST = 8, SLOW = 20, DON = 16, MAX_POS = 3, MAX_ORDERS = 4;
+const WEIGHT = 0.15, SLIP = 100, COOLDOWN = 3; // 15% equity, 1% slippage cap
+const kf = 2 / (FAST + 1), ks = 2 / (SLOW + 1);
 
-function num(v) {
-  if (v === null || v === undefined || v === "") return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-}
+let hello = null, seq = -1, counter = 0;
+const sym = new Map();
+const scale = new Map();
 
-function pick(obj, keys) {
-  if (!obj || typeof obj !== "object") return null;
-  for (const k of keys) {
-    if (obj[k] !== undefined && obj[k] !== null) return obj[k];
+function stateOf(s) {
+  let st = sym.get(s);
+  if (!st) {
+    st = { n: 0, ef: 0, es: 0, close: 0, depth: 0, highs: new Array(DON).fill(0), hi: 0, peak: 0, coolUntil: -1, wasHeld: false };
+    sym.set(s, st);
   }
-  return null;
+  return st;
 }
 
-function containersOf(input) {
-  const out = [];
-  const seen = new Set();
-  const queue = [input];
-  while (queue.length) {
-    const cur = queue.shift();
-    if (!cur || typeof cur !== "object" || Array.isArray(cur) || seen.has(cur)) continue;
-    seen.add(cur);
-    out.push(cur);
-    for (const k of ["data", "input", "market", "state", "portfolio", "account", "context"]) {
-      if (cur[k] && typeof cur[k] === "object" && !Array.isArray(cur[k])) queue.push(cur[k]);
+function onBar(bar) {
+  const sc = scale.get(bar.symbol);
+  if (!sc) return;
+  const close = Number(bar.c) / 10 ** sc.price;
+  const high = Number(bar.h) / 10 ** sc.price;
+  if (!(close > 0)) return;
+  const st = stateOf(bar.symbol);
+  if (st.n === 0) { st.ef = close; st.es = close; }
+  else { st.ef += kf * (close - st.ef); st.es += ks * (close - st.es); }
+  st.donHigh = st.n >= DON ? Math.max(...st.highs) : Infinity;
+  st.highs[st.hi] = high > 0 ? high : close;
+  st.hi = (st.hi + 1) % DON;
+  st.n += 1; st.close = close;
+  st.depth = Math.min(...bar.c_depth.map((x) => Number(x)));
+}
+
+function valueUnits(symbol, qtyRaw) {
+  const sc = scale.get(symbol), st = sym.get(symbol);
+  if (!sc || !st) return 0;
+  return Number(BigInt(qtyRaw)) / 10 ** sc.qty * st.close * 10 ** hello.capital.quote_scale;
+}
+
+function decide(batch) {
+  const orders = [];
+  const cash = Number(batch.account.cash_quote_units);
+  const equity = Number(batch.account.equity_quote_units);
+  const held = new Map(batch.account.positions.map((p) => [p.symbol, p]));
+  if ((hello.warmup_bars && seq < hello.warmup_bars) || !(equity > 0)) return orders;
+  const minNotional = Number(hello.fees.min_notional_quote_units);
+  const depthUnit = 10 ** (hello.capital.quote_scale - 6);
+
+  for (const [symbol, st] of sym) {
+    if (held.has(symbol)) { st.wasHeld = true; st.peak = Math.max(st.peak, st.close); }
+    else if (st.wasHeld) { st.wasHeld = false; st.peak = 0; st.coolUntil = seq + COOLDOWN; }
+  }
+  for (const [symbol, pos] of held) {
+    if (orders.length >= MAX_ORDERS) break;
+    const st = sym.get(symbol);
+    if (!st || st.n < 2) continue;
+    const cost = Number(pos.cost_quote_units);
+    const pnl = cost > 0 ? valueUnits(symbol, pos.qty) / cost - 1 : 0;
+    const trail = st.peak > 0 && pnl > 0.03 && st.close <= st.peak * 0.94;
+    if (st.ef < st.es || pnl <= -0.05 || pnl >= 0.12 || trail) {
+      orders.push({ side: 'sell', client_id: 'o' + (++counter), symbol, qty: String(pos.qty), max_slippage_bps: SLIP });
     }
   }
-  return out;
+  let open = held.size;
+  for (const bar of batch.bars) {
+    if (orders.length >= MAX_ORDERS || open >= MAX_POS) break;
+    if (held.has(bar.symbol)) continue;
+    const st = sym.get(bar.symbol);
+    if (!st || st.n < SLOW || seq < st.coolUntil) continue;
+    if (!(st.close > st.donHigh && st.ef > st.es && st.close > st.es)) continue;
+    let spend = Math.floor(Math.min(cash * 0.3, equity * WEIGHT, st.depth * depthUnit * 0.02));
+    if (spend < minNotional) continue;
+    orders.push({ side: 'buy', client_id: 'o' + (++counter), symbol: bar.symbol, notional_quote_units: String(spend), max_slippage_bps: SLIP });
+    open += 1;
+  }
+  return orders;
 }
 
-function findField(containers, keys) {
-  for (const c of containers) {
-    const v = pick(c, keys);
-    if (v !== null) return v;
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'hello') {
+    hello = msg;
+    for (const s of msg.symbols) scale.set(s.symbol, { price: s.price_scale, qty: s.qty_scale });
+  } else if (msg.type === 'batch') {
+    seq = msg.seq;
+    for (const bar of msg.bars) onBar(bar);
+    process.stdout.write(JSON.stringify({ type: 'reply', seq: msg.seq, orders: decide(msg) }) + '\n');
+  } else if (msg.type === 'done') {
+    rl.close();
   }
-  return null;
-}
-
-function normalizeCandle(raw) {
-  if (typeof raw === "number" || typeof raw === "string") {
-    const close = num(raw);
-    return close > 0 ? { open: close, high: close, low: close, close, volume: null, time: null } : null;
-  }
-  if (Array.isArray(raw)) {
-    // [ts, open, high, low, close, volume?] or [open, high, low, close, volume?]
-    let a = raw.slice();
-    let time = null;
-    if (a.length >= 5 && num(a[0]) > 1e9) { time = num(a[0]); a = a.slice(1); }
-    const open = num(a[0]), high = num(a[1]), low = num(a[2]), close = num(a[3]);
-    const volume = a.length > 4 ? num(a[4]) : null;
-    if (!(close > 0)) return null;
-    return {
-      open: open > 0 ? open : close,
-      high: high > 0 ? high : close,
-      low: low > 0 ? low : close,
-      close, volume, time,
-    };
-  }
-  if (raw && typeof raw === "object") {
-    const close = num(pick(raw, ["close", "c", "price", "last", "closePrice"]));
-    if (!(close > 0)) return null;
-    const open = num(pick(raw, ["open", "o", "openPrice"]));
-    const high = num(pick(raw, ["high", "h", "highPrice"]));
-    const low = num(pick(raw, ["low", "l", "lowPrice"]));
-    const volume = num(pick(raw, ["volume", "v", "vol", "baseVolume", "quoteVolume"]));
-    let time = num(pick(raw, ["timestamp", "time", "ts", "openTime", "date"]));
-    if (time === null && typeof raw.date === "string") {
-      const parsed = Date.parse(raw.date);
-      time = Number.isFinite(parsed) ? parsed : null;
-    }
-    return {
-      open: open > 0 ? open : close,
-      high: high > 0 ? high : close,
-      low: low > 0 ? low : close,
-      close, volume, time,
-    };
-  }
-  return null;
-}
-
-function getCandles(containers, input) {
-  let raw = null;
-  if (Array.isArray(input)) raw = input;
-  if (!raw) {
-    for (const c of containers) {
-      const v = pick(c, ["candles", "bars", "prices", "ohlcv", "klines", "history", "data"]);
-      if (Array.isArray(v) && v.length) { raw = v; break; }
-    }
-  }
-  if (!Array.isArray(raw)) return [];
-  const candles = raw.map(normalizeCandle).filter(Boolean);
-  // Tolerate newest-first feeds: reverse when timestamps run backwards.
-  const times = candles.map((c) => c.time).filter((t) => t !== null);
-  if (times.length >= 2 && times[0] > times[times.length - 1]) candles.reverse();
-  return candles;
-}
-
-function getCash(containers) {
-  let cash = findField(containers, [
-    "cash", "availableCash", "available", "buyingPower", "usdc",
-    "quoteBalance", "balance", "funds", "freeCash",
-  ]);
-  if (cash && typeof cash === "object") {
-    cash = pick(cash, ["amount", "available", "free", "value", "balance"]);
-  }
-  const n = num(cash);
-  return n !== null && n > 0 ? n : 0;
-}
-
-function getPosition(containers) {
-  let pos = findField(containers, ["position", "openPosition", "holding", "holdings", "positions"]);
-  if (Array.isArray(pos)) {
-    pos = pos.find((p) => p && typeof p === "object" &&
-      String(p.symbol || p.pair || p.asset || "").toUpperCase().includes("SOL")) || pos[0] || null;
-  }
-  if (pos && typeof pos === "object" && !pick(pos, ["amount", "quantity", "qty", "size", "units"])) {
-    // e.g. position: { "SOL/USDC": { amount: ... } } or { SOL: 1.5 }
-    const inner = pick(pos, [SYMBOL, "SOL", "sol"]);
-    if (inner !== null) pos = inner;
-  }
-  if (typeof pos === "number" || typeof pos === "string") {
-    const amount = num(pos);
-    return amount > 0 ? { amount, entryPrice: null, peakPrice: null, entryIndex: null } : null;
-  }
-  if (!pos || typeof pos !== "object") return null;
-  const amount = num(pick(pos, ["amount", "quantity", "qty", "size", "units", "baseAmount", "sol", "holding"]));
-  if (!(amount > 0)) return null;
-  return {
-    amount,
-    entryPrice: num(pick(pos, ["entryPrice", "avgPrice", "averagePrice", "averageEntryPrice", "openPrice", "costPrice", "entry", "avgCost"])),
-    peakPrice: num(pick(pos, ["highestPrice", "peakPrice", "highWaterMark", "trailingPeak", "maxPrice", "highest"])),
-    entryIndex: num(pick(pos, ["entryIndex", "entryBarIndex", "openedAtIndex"])),
-  };
-}
-
-// Cooldown: after an exit, wait COOLDOWN_BARS bars before re-entering.
-// The harness may report this as bars remaining, bars since the exit, the
-// exit bar index, or the exit time (1h bars, so 3 bars = 3 hours).
-// Absent state means no cooldown — a fresh start may trade immediately.
-// Exits are never blocked by the cooldown, only new entries.
-function inCooldown(containers, candles) {
-  const remaining = num(findField(containers, [
-    "cooldownBarsRemaining", "cooldownRemaining", "cooldownBars", "cooldown",
-  ]));
-  if (remaining !== null && remaining > 0) return true;
-
-  const barsSinceExit = num(findField(containers, [
-    "barsSinceExit", "barsSinceLastExit", "barsSinceSell", "barsSinceLastSell",
-  ]));
-  if (barsSinceExit !== null && barsSinceExit >= 0 && barsSinceExit < COOLDOWN_BARS) return true;
-
-  const lastExitIndex = num(findField(containers, [
-    "lastExitIndex", "lastExitBarIndex", "lastSellIndex", "lastSellBarIndex",
-  ]));
-  if (lastExitIndex !== null) {
-    const diff = candles.length - 1 - lastExitIndex;
-    if (diff >= 0 && diff < COOLDOWN_BARS) return true;
-  }
-
-  const lastExitTime = num(findField(containers, [
-    "lastExitTime", "lastExitTimestamp", "lastSellTime", "lastSellTimestamp",
-  ]));
-  const lastTime = candles.length ? candles[candles.length - 1].time : null;
-  if (lastExitTime !== null && lastTime !== null) {
-    const toMs = (t) => (t < 1e12 ? t * 1000 : t);
-    const diffMs = toMs(lastTime) - toMs(lastExitTime);
-    if (diffMs >= 0 && diffMs < COOLDOWN_BARS * 3600 * 1000) return true;
-  }
-  return false;
-}
-
-function emaSeries(values, period) {
-  const out = new Array(values.length).fill(null);
-  if (values.length < period) return out;
-  const k = 2 / (period + 1);
-  let ema = values.slice(0, period).reduce((s, v) => s + v, 0) / period;
-  out[period - 1] = ema;
-  for (let i = period; i < values.length; i++) {
-    ema = values[i] * k + ema * (1 - k);
-    out[i] = ema;
-  }
-  return out;
-}
-
-function round6(x) {
-  return Math.round(x * 1e6) / 1e6;
-}
-
-function decide(input) {
-  const containers = containersOf(input);
-  const candles = getCandles(containers, input);
-  if (candles.length < MIN_BARS) return { orders: [] }; // not enough data
-
-  const n = candles.length;
-  const last = candles[n - 1];
-  const close = last.close;
-  const closes = candles.map((c) => c.close);
-  const fast = emaSeries(closes, EMA_FAST);
-  const slow = emaSeries(closes, EMA_SLOW);
-  const emaFast = fast[n - 1], emaSlow = slow[n - 1];
-  const prevFast = fast[n - 2], prevSlow = slow[n - 2];
-  if (emaFast === null || emaSlow === null) return { orders: [] };
-
-  const position = getPosition(containers);
-  const cash = getCash(containers);
-
-  // ---- Exits first: protect an open position before considering entry.
-  if (position) {
-    const entry = position.entryPrice;
-    const pnl = entry > 0 ? close / entry - 1 : null;
-    let reason = null;
-    if (pnl !== null && pnl <= STOP_LOSS) {
-      reason = "Stop loss: close is -5% or more below entry";
-    } else if (pnl !== null && pnl >= TAKE_PROFIT) {
-      reason = "Take profit: close is +12% or more above entry";
-    } else {
-      // Trailing stop: peak from the position record, or the highest high
-      // since entry (all supplied bars when the entry bar is unknown).
-      let peak = Math.max(position.peakPrice || 0, entry || 0);
-      const from = position.entryIndex !== null && position.entryIndex >= 0 && position.entryIndex < n
-        ? Math.floor(position.entryIndex) : 0;
-      for (let i = from; i < n; i++) peak = Math.max(peak, candles[i].high);
-      const trailingArmed = entry > 0 ? peak >= entry * 1.03 : peak > close;
-      if (trailingArmed && peak > 0 && close <= peak * (1 - TRAILING_STOP)) {
-        reason = "Trailing stop: close fell 6% below the peak";
-      } else if (prevFast !== null && prevSlow !== null && prevFast >= prevSlow && emaFast < emaSlow) {
-        reason = "EMA cross down: EMA9 crossed below EMA21";
-      }
-    }
-    if (reason) {
-      return { orders: [{ side: "sell", symbol: SYMBOL, amount: round6(position.amount), reason }] };
-    }
-    return { orders: [] }; // holding, no exit trigger, never pyramid
-  }
-
-  // ---- Cooldown: no re-entry for 3 bars after an exit.
-  if (inCooldown(containers, candles)) return { orders: [] };
-
-  // ---- Entry: wave-two breakout with trend + volume confirmation.
-  const prior = candles.slice(n - 1 - DONCHIAN, n - 1);
-  const donchianHigh = Math.max.apply(null, prior.map((c) => c.high));
-  const breakout = close > donchianHigh;
-  const trendUp = emaFast > emaSlow && close > emaSlow &&
-    (prevSlow === null || emaSlow >= prevSlow);
-
-  // Volume must be rising when volume data exists; prices-only feeds pass.
-  let volumeRising = true;
-  if (last.volume !== null && candles[n - 2].volume !== null) {
-    const priorVols = prior.map((c) => c.volume).filter((v) => v !== null);
-    const avgVol = priorVols.length
-      ? priorVols.reduce((s, v) => s + v, 0) / priorVols.length : 0;
-    volumeRising = last.volume > candles[n - 2].volume && last.volume > avgVol;
-  }
-
-  if (breakout && trendUp && volumeRising && cash > 0) {
-    const amount = round6((cash * RISK_FRACTION) / close);
-    if (amount > 0) {
-      return {
-        orders: [{
-          side: "buy",
-          symbol: SYMBOL,
-          amount,
-          reason: "Wave Two breakout: Donchian-20 high broken, EMA9>EMA21 uptrend, volume rising; risk 15% of cash",
-        }],
-      };
-    }
-  }
-  return { orders: [] };
-}
-
-let raw = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => { raw += chunk; });
-process.stdin.on("end", () => {
-  let input = null;
-  try { input = raw.trim() ? JSON.parse(raw) : null; } catch (e) { input = null; }
-  let result;
-  try { result = input ? decide(input) : { orders: [] }; }
-  catch (e) { result = { orders: [] }; }
-  process.stdout.write(JSON.stringify(result) + "\n");
 });
